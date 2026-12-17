@@ -1,0 +1,144 @@
+# Fork-only: signed iOS build uploaded to TestFlight under YOUR Apple Developer account.
+#
+# The other fork workflows ship an UNSIGNED ipa for sideloading, which cannot write to Apple Health
+# (no HealthKit entitlement). This one archives NOOPiOS (with its widget extension and embedded watch
+# app) under your own bundle ids and team, signs it with Xcode automatic signing driven by an
+# App Store Connect API key, and uploads it to App Store Connect, where it lands in TestFlight.
+#
+# One-time setup (see docs/TESTFLIGHT.md for the full walkthrough):
+#   Repository variable  BUNDLE_ID_PREFIX   reverse-DNS prefix you own, e.g. com.example
+#   Repository secrets   APPLE_TEAM_ID      10-character team id (developer.apple.com > Membership)
+#                        ASC_KEY_ID         App Store Connect API key id
+#                        ASC_ISSUER_ID      App Store Connect API issuer id
+#                        ASC_PRIVATE_KEY    full text of the AuthKey_XXXXXX.p8 file
+#   An app record in App Store Connect whose bundle id is <BUNDLE_ID_PREFIX>.noop.
+#
+# Trigger from the Actions tab ("TestFlight (fork)" > Run workflow).
+name: TestFlight (fork)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+jobs:
+  ios-testflight:
+    # iOS 26 Liquid Glass (glassEffect) needs the iOS 26 SDK -> Xcode 26 -> macos-26 (same as app-build.yml).
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      BUNDLE_ID_PREFIX: ${{ vars.BUNDLE_ID_PREFIX }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check configuration
+        run: |
+          missing=0
+          for v in BUNDLE_ID_PREFIX APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID; do
+            if [ -z "${!v}" ]; then echo "::error::$v is not set (see the header of this workflow)."; missing=1; fi
+          done
+          if [ "$BUNDLE_ID_PREFIX" = "com.noopapp" ]; then
+            echo "::error::BUNDLE_ID_PREFIX must be a prefix you own, not the upstream com.noopapp."; missing=1
+          fi
+          [ "$missing" -eq 0 ]
+
+      - name: Write signing identity config + API key
+        env:
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          [ -n "$ASC_PRIVATE_KEY" ] || { echo "::error::ASC_PRIVATE_KEY is not set."; exit 1; }
+          # Config/BundleIdSecrets.xcconfig is gitignored and #include?'d by Config/BundleId.xcconfig, so
+          # every target (app, widgets, watch, complications) and the App Group pick up this prefix.
+          printf 'BUNDLE_ID_PREFIX = %s\nDEVELOPMENT_TEAM = %s\n' "$BUNDLE_ID_PREFIX" "$APPLE_TEAM_ID" \
+            > Config/BundleIdSecrets.xcconfig
+          mkdir -p "$RUNNER_TEMP/asc"
+          printf '%s\n' "$ASC_PRIVATE_KEY" > "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8"
+          echo "ASC_KEY_PATH=$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8" >> "$GITHUB_ENV"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Declare export compliance
+        # NOOP only uses the encryption built into iOS (HTTPS via URLSession for the optional coach
+        # providers and Oura OAuth), which is exempt. Declaring it here stops App Store Connect from
+        # holding every build at "Missing Compliance". Applied to the generated plist, not project.yml,
+        # so the fork stays merge-clean with upstream.
+        run: |
+          /usr/libexec/PlistBuddy -c "Delete :ITSAppUsesNonExemptEncryption" StrandiOS/Resources/Info.plist 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" StrandiOS/Resources/Info.plist
+
+      - name: Pick a build number
+        # CFBundleVersion must increase on every upload for a given version. A UTC timestamp always
+        # does, and passing it on the command line keeps the app, widget and watch targets in lockstep (#416).
+        run: echo "BUILD_NUMBER=$(date -u +%Y%m%d%H%M)" >> "$GITHUB_ENV"
+
+      - name: Archive NOOPiOS (signed, Release)
+        run: |
+          set -o pipefail
+          xcodebuild -project Strand.xcodeproj -scheme NOOPiOS -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/NOOP.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            archive | tee "$RUNNER_TEMP/archive.log" | grep -E 'error:|warning: .*(sign|provision)|\*\* ARCHIVE' || true
+          grep -q '\*\* ARCHIVE SUCCEEDED \*\*' "$RUNNER_TEMP/archive.log" || {
+            tail -80 "$RUNNER_TEMP/archive.log"; echo "::error::Archive failed (log tail above)."; exit 1; }
+
+      - name: Check entitlements in the archive
+        run: |
+          APP="$RUNNER_TEMP/NOOP.xcarchive/Products/Applications/NOOP.app"
+          codesign -d --entitlements :- "$APP" > "$RUNNER_TEMP/ent.plist"
+          cat "$RUNNER_TEMP/ent.plist"
+          grep -q 'com.apple.developer.healthkit' "$RUNNER_TEMP/ent.plist" || {
+            echo "::error::The signed app has no HealthKit entitlement, so it could not write to Apple Health."; exit 1; }
+
+      - name: Export and upload to App Store Connect
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+            <key>testFlightInternalTestingOnly</key><true/>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/NOOP.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          VER=$(grep -m1 'MARKETING_VERSION' project.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          {
+            echo "### Uploaded to App Store Connect"
+            echo "- Bundle id: \`${BUNDLE_ID_PREFIX}.noop\`"
+            echo "- Version ${VER} (${BUILD_NUMBER})"
+            echo "- Internal TestFlight only. Processing takes about 5 to 30 minutes, then the build shows in the TestFlight app."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove API key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/asc" Config/BundleIdSecrets.xcconfig
